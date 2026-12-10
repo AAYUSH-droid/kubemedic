@@ -1,0 +1,88 @@
+# Values for prometheus-community/kube-prometheus-stack 94.7.1, sized for minikube.
+# Installed by `make install-monitoring` into the monitoring namespace.
+
+# minikube doesn't expose these control-plane endpoints, so their scrapes and
+# rules would only produce "target down" noise.
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+defaultRules:
+  rules:
+    etcd: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeControllerManager: false
+    kubeProxy: false
+
+prometheus:
+  prometheusSpec:
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    retention: 2d
+    # Pick up every ServiceMonitor and PrometheusRule in the cluster, not only
+    # ones labelled with this Helm release.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    resources:
+      requests: {cpu: 200m, memory: 400Mi}
+      limits: {memory: 1Gi}
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests: {cpu: 20m, memory: 32Mi}
+      limits: {memory: 128Mi}
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: "null"
+      group_by: [alertname, namespace, pod, deployment, node]
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 4h
+      routes:
+        # Only our rules (monitoring/alert-rules.yaml) reach the bot. The chart's
+        # default rules stay visible in the Alertmanager UI but go nowhere.
+        - receiver: remediation-bot
+          matchers: ['platform="self-healing"']
+          group_wait: 5s
+          # Re-send while still firing; the bot's 300s cooldown absorbs repeats.
+          repeat_interval: 5m
+    receivers:
+      - name: "null"
+      - name: remediation-bot
+        webhook_configs:
+          - url: http://remediation-bot.monitoring.svc.cluster.local:9000/alerts
+            send_resolved: true
+            max_alerts: 20
+
+grafana:
+  adminPassword: grafana-admin-pass     # local minikube only
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 256Mi}
+  sidecar:
+    dashboards:
+      searchNamespace: ALL
+
+kube-state-metrics:
+  resources:
+    requests: {cpu: 20m, memory: 64Mi}
+    limits: {memory: 128Mi}
+
+prometheus-node-exporter:
+  resources:
+    requests: {cpu: 20m, memory: 32Mi}
+    limits: {memory: 64Mi}
+
+prometheusOperator:
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}

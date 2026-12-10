@@ -1,0 +1,132 @@
+# Alerts the remediation bot acts on (or logs). Every rule carries
+# platform: self-healing, which is what routes it to the bot in Alertmanager.
+# Each rule keeps the labels the bot needs: namespace + pod, deployment, or node.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: self-healing
+  namespace: monitoring
+spec:
+  groups:
+    - name: self-healing.pods
+      rules:
+        # Fires on the CrashLoopBackOff state itself, not a restart count, so
+        # it fires within a minute instead of the chart default's 15.
+        - alert: KubePodCrashLooping
+          expr: |
+            max by (namespace, pod, container) (
+              kube_pod_container_status_waiting_reason{namespace="app", reason="CrashLoopBackOff"}
+            ) == 1
+          for: 15s
+          labels: {severity: critical, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} is crash-looping"
+            runbook: docs/runbooks/pod-crash-loop.md
+
+        - alert: PodOOMKilled
+          expr: |
+            max by (namespace, pod, container) (
+              kube_pod_container_status_last_terminated_reason{namespace="app", reason="OOMKilled"}
+            ) == 1
+            and on (namespace, pod, container)
+            increase(kube_pod_container_status_restarts_total{namespace="app"}[5m]) > 0
+          labels: {severity: critical, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} was OOM killed"
+
+        - alert: HighMemoryUtilization
+          expr: |
+            max by (namespace, pod, container) (
+              container_memory_working_set_bytes{namespace="app", container!="", container!="POD"}
+            )
+            / on (namespace, pod, container)
+            max by (namespace, pod, container) (
+              kube_pod_container_resource_limits{namespace="app", resource="memory"}
+            ) > 0.85
+          for: 2m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} memory above 85% of its limit"
+
+        - alert: PodStuckPending
+          expr: max by (namespace, pod) (kube_pod_status_phase{namespace="app", phase="Pending"}) == 1
+          for: 5m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} has been Pending for 5m"
+
+    - name: self-healing.deployments
+      rules:
+        # CPU used / CPU requested, per deployment. The pod-name regex strips the
+        # ReplicaSet hash and pod suffix to recover the deployment name.
+        - alert: HighCPUUtilization
+          expr: |
+            sum by (namespace, deployment) (
+              label_replace(
+                rate(container_cpu_usage_seconds_total{namespace="app", container!="", container!="POD"}[2m]),
+                "deployment", "$1", "pod", "(.+)-[a-z0-9]+-[a-z0-9]+"
+              )
+            )
+            / sum by (namespace, deployment) (
+              label_replace(
+                kube_pod_container_resource_requests{namespace="app", resource="cpu"},
+                "deployment", "$1", "pod", "(.+)-[a-z0-9]+-[a-z0-9]+"
+              )
+            ) > 0.8
+          for: 2m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.deployment }} CPU at {{ $value | humanizePercentage }} of requests"
+            runbook: docs/runbooks/high-cpu.md
+
+        - alert: HighLatency
+          expr: |
+            label_replace(
+              histogram_quantile(0.99,
+                sum by (le, namespace, service) (
+                  rate(http_request_duration_seconds_bucket{namespace="app"}[2m])
+                )
+              ),
+              "deployment", "$1", "service", "(.+)"
+            ) > 2
+          for: 2m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.deployment }} p99 latency {{ $value | humanizeDuration }}"
+            runbook: docs/runbooks/latency-spike.md
+
+        # Alert only: restarting or scaling doesn't fix application errors.
+        - alert: HighErrorRate
+          expr: |
+            sum by (namespace, service) (rate(http_requests_total{namespace="app", status=~"5.."}[2m]))
+            / sum by (namespace, service) (rate(http_requests_total{namespace="app"}[2m])) > 0.05
+          for: 2m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.service }} 5xx rate {{ $value | humanizePercentage }}"
+
+        - alert: DeploymentReplicasMismatch
+          expr: |
+            kube_deployment_spec_replicas{namespace="app"}
+            != kube_deployment_status_replicas_available{namespace="app"}
+          for: 5m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "{{ $labels.deployment }} has had unavailable replicas for 5m"
+
+    - name: self-healing.nodes
+      rules:
+        - alert: NodeNotReady
+          expr: kube_node_status_condition{condition="Ready", status="true"} == 0
+          for: 2m
+          labels: {severity: critical, platform: self-healing}
+          annotations:
+            summary: "Node {{ $labels.node }} is NotReady"
+
+        - alert: NodeHighCPU
+          # Alert only. node-exporter's instance label is IP:port, not a node name.
+          expr: 1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) > 0.85
+          for: 5m
+          labels: {severity: warning, platform: self-healing}
+          annotations:
+            summary: "Node {{ $labels.instance }} CPU above 85%"

@@ -1,0 +1,144 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    name: monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: remediation-bot
+  namespace: monitoring
+---
+# Least privilege: only the verbs each action needs, only in the app namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: remediation-bot
+  namespace: app
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "delete"]                 # restart_pod, owner lookup
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]                           # pod -> ReplicaSet -> Deployment
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch"]                  # bump_memory
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["list", "patch"]                 # bump_min_replicas
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: remediation-bot
+  namespace: app
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: remediation-bot
+subjects:
+  - kind: ServiceAccount
+    name: remediation-bot
+    namespace: monitoring
+---
+# Nodes are cluster-scoped, so cordoning needs a ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: remediation-bot-nodes
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list", "patch"]                 # cordon_node
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: remediation-bot-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: remediation-bot-nodes
+subjects:
+  - kind: ServiceAccount
+    name: remediation-bot
+    namespace: monitoring
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: remediation-bot
+  namespace: monitoring
+  labels:
+    app: remediation-bot
+spec:
+  replicas: 1          # one instance, so the in-memory cooldown is authoritative
+  selector:
+    matchLabels:
+      app: remediation-bot
+  template:
+    metadata:
+      labels:
+        app: remediation-bot
+    spec:
+      serviceAccountName: remediation-bot
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: remediation-bot
+          image: remediation-bot:latest
+          imagePullPolicy: Never      # built inside minikube (make build-minikube)
+          ports:
+            - name: http
+              containerPort: 9000
+          env:
+            - name: DRY_RUN
+              value: "false"
+            - name: ALLOWED_NAMESPACES
+              value: "app"
+            - name: COOLDOWN_SECONDS
+              value: "300"
+            - name: MEMORY_BUMP_PERCENT
+              value: "25"
+            - name: MAX_MEMORY_MI
+              value: "1024"
+            - name: MAX_MIN_REPLICAS
+              value: "6"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: remediation-bot
+  namespace: monitoring
+  labels:
+    app: remediation-bot
+spec:
+  selector:
+    app: remediation-bot
+  ports:
+    - name: http
+      port: 9000
+      targetPort: http
